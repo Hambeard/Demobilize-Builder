@@ -1,9 +1,9 @@
 #!/bin/bash
 #
 # Script: Jamf Connect demobilize workflow builder.sh
-# Version: 1.0
+# Version: 2.0
 # Author: Andrew Needham
-# Date: 11 Nov 2021
+# Date: 17 Dec 2026 (v1.0: 11 Nov 2021)
 #
 ###################################################################################################
 # License information
@@ -28,26 +28,117 @@
 ###################################################################################################
 ## ABOUT ##
 #
-# A script designed to build a framework in Jamf Pro to demobilize and migrate computers with mobile
-# accounts for use with Jamf Connect.
+# Builds a framework in Jamf Pro to demobilize and migrate computers with mobile accounts for use
+# with Jamf Connect.
+#
+## CHANGES IN 2.0 ##
+#
+# - Auth: Jamf Pro API client (OAuth client credentials), Jamf Platform API Gateway, or
+#   username/password (bearer token). No more basic auth on every call.
+# - Check-in, category and script creation use the Jamf Pro API (v3 check-in, v1 categories,
+#   v1 scripts). Extension attribute, smart groups, config profile and policies remain Classic API.
+# - Token is refreshed automatically before it expires, and invalidated on exit where supported.
+# - Fixed: stray ">" in the Trigger script XML, wrong comment/message strings, missing-script
+#   checks now happen before anything is created.
 #
 ## INSTRUCTIONS ##
 #
-# Run using sh "/PATH/TO/SCRIPT". The script needs to load other scripts present in run directory.
-# Please ensure that terminal has TCC access to the location you are running the script from, 
+# Run using bash "/PATH/TO/SCRIPT". Requires jq (included in macOS 15+).
+# The script needs to load other scripts present in the run directory:
+#   Demobilize - Helper.sh, Demobilize - Trigger.sh, Demobilize - Migrate.sh
+# Please ensure that Terminal has TCC access to the location you are running the script from,
 # failure to do so may result in errors.
+#
+# API client privileges needed (Jamf Pro): Create Categories, Create Scripts,
+# Read/Update Check-In (Settings), Create Computer Extension Attributes, Create Smart Computer
+# Groups, Create macOS Configuration Profiles, Create Policies.
 #
 ###################################################################################################
 
-echo "Please enter your Jamf Pro URL (include https://)"
-read -r jssURL
+## UNVERIFIED ASSUMPTION ##
+# Jamf's Platform API Gateway docs cover the Pro API (/pro/v1/...) but do not document how Classic
+# API calls are routed. If you use gateway auth, confirm this prefix against your tenant.
+## Jamf documents the Classic API as "proclassic" on the gateway, but not whether JSSResource or a
+## version segment follows it. The script probes these candidates at start-up (gateway mode only).
+GW_CLASSIC_CANDIDATES=("/proclassic/JSSResource" "/proclassic" "/proclassic/v1")
+GW_CLASSIC_PREFIX=""
+
+###################################################################################################
+
+if ! command -v jq >/dev/null 2>&1; then
+	echo "jq is required but was not found. Install it (macOS 15+ includes it) and re-run."
+	exit 1
+fi
+
+scriptPath="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 || exit ; pwd -P )"
+
+## Check the companion scripts exist before we create anything
+for f in "Demobilize - Helper.sh" "Demobilize - Trigger.sh" "Demobilize - Migrate.sh"; do
+	if [[ ! -f "$scriptPath/$f" ]]; then
+		echo "$f not found in $scriptPath, exiting"
+		exit 1
+	fi
+done
+
+###################################################################################################
+# Prompts
+###################################################################################################
+
+PS3="Select an authentication method: "
+select opt in "Jamf Pro API client (client ID/secret)" "Jamf Platform API Gateway (client ID/secret)" "Jamf Pro username/password"; do
+	case $opt in
+		"Jamf Pro API client"*) authMode="pro-client"; break;;
+		"Jamf Platform API Gateway"*) authMode="gateway"; break;;
+		"Jamf Pro username/password") authMode="pro-user"; break;;
+		*) echo "Invalid selection $REPLY";;
+	esac
+done
 echo
-echo "Please enter your Jamf Pro username"
-read -r apiUser
-echo
-echo "Please enter your Jamf Pro password"
-read -rs apiPass
-echo
+
+jssURL=""; gwBase=""; tenantId=""
+case "$authMode" in
+	gateway)
+		echo "Select your Platform API region (us, eu or apac)"
+		read -r region
+		gwBase="https://${region}.api.jamfcloud.com"
+		echo
+		echo "Please enter your Tenant ID (sent as X-Tenant-Id)"
+		read -r tenantId
+		echo
+		echo "Please enter your Platform API client ID"
+		read -r clientId
+		echo
+		echo "Please enter your Platform API client secret"
+		read -rs clientSecret
+		echo
+		;;
+	pro-client)
+		echo "Please enter your Jamf Pro URL (include https://)"
+		read -r jssURL
+		echo
+		echo "Please enter your API client ID"
+		read -r clientId
+		echo
+		echo "Please enter your API client secret"
+		read -rs clientSecret
+		echo
+		;;
+	pro-user)
+		echo "Please enter your Jamf Pro URL (include https://)"
+		read -r jssURL
+		echo
+		echo "Please enter your Jamf Pro username"
+		read -r apiUser
+		echo
+		echo "Please enter your Jamf Pro password"
+		read -rs apiPass
+		echo
+		;;
+esac
+
+## Strip any trailing slash
+jssURL="${jssURL%/}"
+
 PS3="Select a workflow: "
 select opt in "Demobilize only" "Demobilize & migrate"; do
 	case $opt in
@@ -72,109 +163,179 @@ echo "Script status message: HTTP status code"
 echo "-------------"
 echo
 
-## Ensure that 
-strLen=$((${#jssURL}-1))
-lastChar="${jssURL:$strLen:1}"
-if [ ! "$lastChar" = "/" ];then
-	jssURL="${jssURL}/"
+###################################################################################################
+# Auth + request helpers
+###################################################################################################
+
+TOKEN=""
+TOKEN_EXP=0
+API_CODE=""
+API_BODY=""
+
+## Obtain a token for the selected method. Sets TOKEN and TOKEN_EXP (epoch seconds).
+getToken(){
+	local resp code body expiresIn
+	case "$authMode" in
+		pro-client)
+			resp=$( curl -s -w "##%{http_code}" -X POST "${jssURL}/api/v1/oauth/token" \
+				-H "Content-Type: application/x-www-form-urlencoded" \
+				--data-urlencode "grant_type=client_credentials" \
+				--data-urlencode "client_id=${clientId}" \
+				--data-urlencode "client_secret=${clientSecret}" )
+			;;
+		gateway)
+			resp=$( curl -s -w "##%{http_code}" -X POST "${gwBase}/auth/token" \
+				-H "Content-Type: application/x-www-form-urlencoded" \
+				--data-urlencode "grant_type=client_credentials" \
+				--data-urlencode "client_id=${clientId}" \
+				--data-urlencode "client_secret=${clientSecret}" )
+			;;
+		pro-user)
+			resp=$( curl -s -w "##%{http_code}" -X POST "${jssURL}/api/v1/auth/token" \
+				-u "${apiUser}:${apiPass}" )
+			;;
+	esac
+	code="${resp##*##}"
+	body="${resp%##*}"
+	if [[ "$code" != "200" ]]; then
+		echo "Authentication failed (HTTP $code). Check your credentials/URL and API client privileges."
+		exit 1
+	fi
+	TOKEN=$( echo "$body" | jq -r '.access_token // .token' )
+	if [[ "$authMode" == "pro-user" ]]; then
+		## Jamf returns an ISO timestamp; we just assume the documented 20 min default minus margin
+		expiresIn=1200
+	else
+		expiresIn=$( echo "$body" | jq -r '.expires_in // 900' )
+	fi
+	TOKEN_EXP=$(( $(date +%s) + expiresIn ))
+}
+
+## Refresh the token if it is within 60 seconds of expiring
+ensureToken(){
+	if [[ -z "$TOKEN" ]] || (( $(date +%s) >= TOKEN_EXP - 60 )); then
+		getToken
+	fi
+}
+
+## Invalidate a username/password token on exit (OAuth tokens cannot be invalidated)
+cleanup(){
+	if [[ "$authMode" == "pro-user" && -n "$TOKEN" ]]; then
+		curl -s -X POST "${jssURL}/api/v1/auth/invalidate-token" -H "Authorization: Bearer ${TOKEN}" >/dev/null
+	fi
+}
+trap cleanup EXIT
+
+## Build URLs. Pro API: proUrl "v1/categories"   Classic: classicUrl "categories/id/0"
+proUrl(){
+	if [[ "$authMode" == "gateway" ]]; then
+		echo "${gwBase}/pro/$1"
+	else
+		echo "${jssURL}/api/$1"
+	fi
+}
+classicUrl(){
+	if [[ "$authMode" == "gateway" ]]; then
+		echo "${gwBase}${GW_CLASSIC_PREFIX}/$1"
+	else
+		echo "${jssURL}/JSSResource/$1"
+	fi
+}
+
+## api METHOD URL CONTENT-TYPE [BODY]  ->  sets API_CODE and API_BODY
+api(){
+	local method="$1" url="$2" ctype="$3" body="${4:-}" out
+	local args
+	ensureToken
+	args=(-s -w "##%{http_code}" -X "$method" -H "Authorization: Bearer ${TOKEN}" -H "Accept: ${ctype}")
+	[[ -n "$tenantId" ]] && args+=(-H "X-Tenant-Id: ${tenantId}")
+	[[ -n "$body" ]] && args+=(-H "Content-Type: ${ctype}" --data-binary "$body")
+	out=$( curl "${args[@]}" "$url" )
+	API_CODE="${out##*##}"
+	API_BODY="${out%##*}"
+}
+
+## step "Success message" "Error message" METHOD URL CONTENT-TYPE BODY OK-CODE
+## Retries up to 3 times; does not retry on 400/401/403/409 (will not succeed on retry)
+step(){
+	local okMsg="$1" errMsg="$2" method="$3" url="$4" ctype="$5" body="$6" ok="$7" attempt=1
+	while (( attempt <= 3 )); do
+		api "$method" "$url" "$ctype" "$body"
+		if [[ "$API_CODE" == "$ok" ]]; then
+			echo "$okMsg"
+			return 0
+		fi
+		## Already exists (Classic returns 409, Pro API returns 400 DUPLICATE_FIELD): skip, don't fail
+		if [[ "$API_CODE" == "409" ]] || { [[ "$API_CODE" == "400" ]] && [[ "$API_BODY" == *DUPLICATE_FIELD* ]]; }; then
+			echo "Already exists, skipping: ${okMsg% created}"
+			return 0
+		fi
+		echo "$API_CODE"
+		[[ -n "$API_BODY" ]] && echo "  Response: $(echo "$API_BODY" | tr -d '\n' | cut -c1-400)"
+		case "$API_CODE" in 400|401|403|409) break;; esac
+		(( attempt++ ))
+		sleep 3
+	done
+	echo "$errMsg"
+	return 1
+}
+
+XML="application/xml"
+JSON="application/json"
+
+## Gateway: find the working Classic path
+if [[ "$authMode" == "gateway" ]]; then
+	for candidate in "${GW_CLASSIC_CANDIDATES[@]}"; do
+		GW_CLASSIC_PREFIX="$candidate"
+		api GET "$(classicUrl categories)" "$XML"
+		if [[ "$API_CODE" == "200" ]]; then
+			echo "Classic API reachable via gateway at ${candidate}"
+			break
+		fi
+		echo "Classic probe ${candidate}: HTTP ${API_CODE}"
+		GW_CLASSIC_PREFIX=""
+	done
+	if [[ -z "$GW_CLASSIC_PREFIX" ]]; then
+		echo "Could not reach the Classic API through the gateway; Classic steps will fail."
+		echo "Check the integration's Classic privileges, or use the Jamf Pro API client option."
+	fi
+	echo
 fi
 
-scriptPath="$( cd -- "$(dirname "$0")" || exit >/dev/null 2>&1 ; pwd -P )"
+###################################################################################################
+# Check-in settings (Pro API v3): enable login/logout hooks + check for policies at login/logout
+###################################################################################################
 
-## Enable login hooks
-count="1"
-until [[ "$count" -eq 3 ]]; do
-	resultHooks=$( curl -H "Content-Type: application/xml" \
-	-sfu "${apiUser}:${apiPass}" \
-	-w "##%{http_code}" \
-	-X PUT "${jssURL}JSSResource/computercheckin" \
-	-d '<?xml version="1.0" encoding="UTF-8"?>
-		<computer_check_in>
-			<create_login_logout_hooks>true</create_login_logout_hooks>
-		</computer_check_in>'
-	)
-	resultHooksCode=$( echo "$resultHooks" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultHooksCode" == "201" ]]; then
-		echo "Login hooks enabled"
-		break
-	else
-		echo "$resultHooksCode"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error enabling Login hooks."
-	fi
-	sleep 3
-done
+api GET "$(proUrl v3/check-in)" "$JSON"
+if [[ "$API_CODE" == "200" ]]; then
+	## PUT replaces the object, so send back the current settings with our two changes
+	checkInBody=$( echo "$API_BODY" | jq -c '.createHooks = true | .hookPolicies = true' )
+	step "Login hooks and check for policies at login enabled" \
+		"Error enabling login hooks / check for policies at login" \
+		PUT "$(proUrl v3/check-in)" "$JSON" "$checkInBody" 200
+else
+	echo "$API_CODE"
+	echo "Error reading check-in settings"
+fi
 
 echo
 
-## Enable Check for policies at login
-count="1"
-until [[ "$count" -eq 3 ]]; do
-	resultCheckLogin=$( curl -H "Content-Type: application/xml" \
-	-sfu "${apiUser}:${apiPass}" \
-	-w "##%{http_code}" \
-	-X PUT "${jssURL}JSSResource/computercheckin" \
-	-d '<?xml version="1.0" encoding="UTF-8"?>
-		<computer_check_in>
-			<check_for_policies_at_login_logout>true</check_for_policies_at_login_logout>
-		</computer_check_in>'
-	)
-	resultCheckLoginCode=$( echo "$resultCheckLogin" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultCheckLoginCode" == "201" ]]; then
-		echo "Check for policies at login enabled"
-		break
-	else
-		echo "$resultCheckLoginCode"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error enabling Check for policies at login"
-	fi
-	sleep 3
-done
+###################################################################################################
+# Category (Pro API v1)
+###################################################################################################
+
+step "Jamf Connect category created" "Error creating Jamf Connect category" \
+	POST "$(proUrl v1/categories)" "$JSON" \
+	'{"name":"Jamf Connect","priority":9}' 201
 
 echo
 
-## Create Jamf Connect category
-count="1"
-until [[ "$count" -eq 3 ]]; do
-	resultCat=$( curl -H "Content-Type: application/xml" \
-	-sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/categories/id/0" \
-	-X POST \
-	-w "##%{http_code}" \
-	-d '<?xml version="1.0" encoding="UTF-8"?>
-		<category>
-			<id>0</id>
-			<name>Jamf Connect</name>
-			<priority>9</priority>
-		</category>'
-	)
-	resultCatCode=$( echo "$resultCat" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultCatCode" == "201" ]]; then
-		echo "Jamf Connect category created"
-		break
-	else
-		echo "$resultCatCode"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Jamf Connect category"
-	fi
-	sleep 3
-done
+###################################################################################################
+# Mobile Accounts Extension Attribute (Classic)
+###################################################################################################
 
-echo
-
-## Create Mobile Accounts Extension Attribute
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultEA=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/computerextensionattributes/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+eaBody=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <computer_extension_attribute>
 	<id>0</id>
 	<name>Mobile Accounts</name>
@@ -196,177 +357,44 @@ exit 0</script>
 	</input_type>
 	<inventory_display>General</inventory_display>
 	<recon_display>Extension Attributes</recon_display>
-</computer_extension_attribute>'
+</computer_extension_attribute>
+EOF
 )
-resultEACode=$( echo "$resultEA" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultEACode" == "201" ]]; then
-		echo "Extension Attribute created"
-		break
-	else
-		echo "$resultEACode"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Extension Attribute"
-	fi
-	sleep 3
-done
+step "Extension Attribute created" "Error creating Extension Attribute" \
+	POST "$(classicUrl computerextensionattributes/id/0)" "$XML" "$eaBody" 201
 
 echo
 
-## Create Demobilize - Helper.sh
-if [[ ! -f "$scriptPath/Demobilize - Helper.sh" ]]; then
-	echo "Demobilize - Helper.sh not found, exiting"
-	exit 1
-else
-jamfHelperScript=$( /bin/cat "$scriptPath/Demobilize - Helper.sh" )
-jamfHelperScript=$( echo "$jamfHelperScript" | base64 )
+###################################################################################################
+# Scripts (Pro API v1 - script contents are plain text, no base64)
+###################################################################################################
 
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultScript=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/scripts/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
-<script>
-	<id>0</id>
-	<name>Demobilize - Helper</name>
-	<category>Jamf Connect</category>
-	<filename>Demobilize - Helper.sh</filename>
-	<info/>
-	<notes/>
-	<priority>After</priority>
-	<parameters>
-		<parameter4>Title</parameter4>
-		<parameter5>Message line 1</parameter5>
-		<parameter6>Message line 2</parameter6>
-		<parameter7>Icon path</parameter7>
-	</parameters>
-	<os_requirements/>
-	<script_contents_encoded>'"$jamfHelperScript"'</script_contents_encoded>
-</script>' \
-)
-resultScriptCode=$( echo "$resultScript" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultScriptCode" == "201" ]]; then
-		echo "Demobilize - Helper script created"
-		break
-	else
-		echo "$resultScriptCode"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Demobilize - Helper script"
-	fi
-sleep 3
-done
-fi
+## createScript "Name" "file" [param4] [param5] [param6] [param7]
+createScript(){
+	local name="$1" file="$2" body
+	body=$( jq -n -c \
+		--arg name "$name" \
+		--rawfile contents "$scriptPath/$file" \
+		--arg p4 "${3:-}" --arg p5 "${4:-}" --arg p6 "${5:-}" --arg p7 "${6:-}" \
+		'{name:$name, categoryName:"Jamf Connect", priority:"AFTER", info:"", notes:"",
+		  parameter4:$p4, parameter5:$p5, parameter6:$p6, parameter7:$p7, scriptContents:$contents}
+		 | with_entries(select(.value != ""))
+		 | . + {info:"", notes:""}' )
+	step "$name script created" "Error creating $name script" \
+		POST "$(proUrl v1/scripts)" "$JSON" "$body" 201
+	echo
+}
 
-echo
+createScript "Demobilize - Helper" "Demobilize - Helper.sh" "Title" "Message line 1" "Message line 2" "Icon path"
+createScript "Demobilize - Trigger" "Demobilize - Trigger.sh" "Custom trigger (optional)"
+createScript "Demobilize - Migrate" "Demobilize - Migrate.sh"
 
-## Create Demobilize - Trigger.sh
-if [[ ! -f "$scriptPath/Demobilize - Trigger.sh" ]]; then
-	echo "Demobilize - Trigger.sh not found, exiting"
-	exit 1
-else
-jamfHelperScript2=$( /bin/cat "$scriptPath/Demobilize - Trigger.sh" )
-jamfHelperScript2=$( echo "$jamfHelperScript2" | base64 )
+###################################################################################################
+# Smart Computer Groups (Classic)
+###################################################################################################
 
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultScript2=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/scripts/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
-<script>
-	<id>0</id>
-	<name>Demobilize - Trigger</name>
-	<category>Jamf Connect</category>
-	<filename>Demobilize - Trigger.sh</filename>
-	<info/>
-	<notes/>
-	<priority>After</priority>
-	<parameters>
-	<parameter4>Custom trigger (optional)</parameter4>
-	</parameters>
-	<os_requirements/>
-	<script_contents_encoded>'"$jamfHelperScript2"'</script_contents_encoded>>
-</script>' \
-)
-resultScript2Code=$( echo "$resultScript2" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultScript2Code" == "201" ]]; then
-		echo "Demobilize - Trigger script created"
-		break
-	else
-		echo "$resultScript2Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Demobilize - Trigger script"
-	fi
-sleep 3
-done
-fi
-
-echo
-
-## Create Demobilize - Helper.sh
-if [[ ! -f "$scriptPath/Demobilize - Migrate.sh" ]]; then
-	echo "Demobilize - Migrate.sh not found, exiting"
-	exit 1
-else
-jamfHelperScript3=$( /bin/cat "$scriptPath/Demobilize - Migrate.sh" )
-jamfHelperScript3=$( echo "$jamfHelperScript3" | base64 )
-
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultScript3=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/scripts/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
-<script>
-	<id>0</id>
-	<name>Demobilize - Migrate</name>
-	<category>Jamf Connect</category>
-	<filename>Demobilize - Migrate.sh</filename>
-	<info/>
-	<notes/>
-	<priority>After</priority>
-	<parameters>
-	</parameters>
-	<os_requirements/>
-	<script_contents_encoded>'"$jamfHelperScript3"'</script_contents_encoded>
-</script>' \
-)
-	resultScript3Code=$( echo "$resultScript3" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultScript3Code" == "201" ]]; then
-		echo "Demobilize - Migrate script created"
-		break
-	else
-		echo "$resultScript3Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Demobilize - Migrate script"
-	fi
-sleep 3
-done
-fi
-
-echo
-
-## Create Smart Computer Groups
-	
-## Demobilize - No Mobile Accounts
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultSG1=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/computergroups/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+sg1=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <computer_group>
 	<id>0</id>
 	<name>Demobilize - No Mobile Accounts</name>
@@ -386,32 +414,16 @@ resultSG1=$( curl -H "Content-Type: application/xml" \
 			<closing_paren>false</closing_paren>
 		</criterion>
 	</criteria>
-</computer_group>'
+</computer_group>
+EOF
 )
-resultSG1Code=$( echo "$resultSG1" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultSG1Code" == "201" ]]; then
-		echo "Smart Group (Demobilize - No Mobile Accounts) created"
-		break
-	else
-		echo "$resultSG1Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Smart Group (Demobilize - No Mobile Accounts)"
-	fi
-	sleep 3
-done
-
+step "Smart Group (Demobilize - No Mobile Accounts) created" \
+	"Error creating Smart Group (Demobilize - No Mobile Accounts)" \
+	POST "$(classicUrl computergroups/id/0)" "$XML" "$sg1" 201
 echo
 
-## Demobilize - Mobile Accounts
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultSG2=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/computergroups/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+sg2=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <computer_group>
 	<id>0</id>
 	<name>Demobilize - Mobile Accounts</name>
@@ -440,32 +452,16 @@ resultSG2=$( curl -H "Content-Type: application/xml" \
 			<closing_paren>false</closing_paren>
 		</criterion>
 	</criteria>
-</computer_group>'
+</computer_group>
+EOF
 )
-resultSG2Code=$( echo "$resultSG2" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultSG2Code" == "201" ]]; then
-		echo "Smart Group (Demobilize - Mobile Accounts) created"
-		break
-	else
-		echo "$resultSG2Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Smart Group (Demobilize - Mobile Accounts)"
-	fi
-sleep 3
-done
-
+step "Smart Group (Demobilize - Mobile Accounts) created" \
+	"Error creating Smart Group (Demobilize - Mobile Accounts)" \
+	POST "$(classicUrl computergroups/id/0)" "$XML" "$sg2" 201
 echo
 
-## Demobilize - Jamf Connect not installed
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultSG3=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/computergroups/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+sg3=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <computer_group>
 	<id>0</id>
 	<name>Demobilize - Jamf Connect not installed</name>
@@ -485,32 +481,16 @@ resultSG3=$( curl -H "Content-Type: application/xml" \
 			<closing_paren>false</closing_paren>
 		</criterion>
 	</criteria>
-</computer_group>'
+</computer_group>
+EOF
 )
-resultSG3Code=$( echo "$resultSG3" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultSG3Code" == "201" ]]; then
-		echo "Smart Group (Demobilize - Jamf Connect not installed) created"
-		break
-	else
-		echo "$resultSG3Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Smart Group (Demobilize - Jamf Connect not installed)"
-	fi
-	sleep 3
-done
-
+step "Smart Group (Demobilize - Jamf Connect not installed) created" \
+	"Error creating Smart Group (Demobilize - Jamf Connect not installed)" \
+	POST "$(classicUrl computergroups/id/0)" "$XML" "$sg3" 201
 echo
 
-## Demobilize - Jamf Connect installed
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultSG4=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/computergroups/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+sg4=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <computer_group>
 	<id>0</id>
 	<name>Demobilize - Jamf Connect installed</name>
@@ -530,32 +510,21 @@ resultSG4=$( curl -H "Content-Type: application/xml" \
 			<closing_paren>false</closing_paren>
 		</criterion>
 	</criteria>
-</computer_group>'
+</computer_group>
+EOF
 )
-resultSG4Code=$( echo "$resultSG4" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultSG4Code" == "201" ]]; then
-		echo "Smart Group (Demobilize - Jamf Connect installed) created"
-		break
-	else
-		echo "$resultSG4Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Smart Group (Demobilize - Jamf Connect installed)"
-	fi
-sleep 3
-done
-
+step "Smart Group (Demobilize - Jamf Connect installed) created" \
+	"Error creating Smart Group (Demobilize - Jamf Connect installed)" \
+	POST "$(classicUrl computergroups/id/0)" "$XML" "$sg4" 201
 echo
 
-## Create Demobilize - Jamf System Events PPPC configuration profile (required to allow us to request users log out)
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultPPPC=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/osxconfigurationprofiles/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+###################################################################################################
+# Jamf System Events PPPC configuration profile (Classic)
+# Required to allow us to request users log out
+###################################################################################################
+
+pppc=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <os_x_configuration_profile>
 <general>
 	<id>0</id>
@@ -578,32 +547,20 @@ resultPPPC=$( curl -H "Content-Type: application/xml" \
 	<scope>
 		<all_computers>false</all_computers>
 	</scope>
-</os_x_configuration_profile>'
+</os_x_configuration_profile>
+EOF
 )
-resultPPPCCode=$( echo "$resultPPPC" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultPPPCCode" == "201" ]]; then
-		echo "Demobilize - Jamf System Events PPPC configuration profile created"
-		break
-	else
-		echo "$resultPPPCCode"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Demobilize - Jamf System Events PPPC configuration profile"
-	fi
-sleep 3
-done
-
+step "Demobilize - Jamf System Events PPPC configuration profile created" \
+	"Error creating Demobilize - Jamf System Events PPPC configuration profile" \
+	POST "$(classicUrl osxconfigurationprofiles/id/0)" "$XML" "$pppc" 201
 echo
 
-## Create Policy 1
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultPolicy1=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/policies/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+###################################################################################################
+# Policies (Classic)
+###################################################################################################
+
+policy1=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <policy>
 	<general>
 		<name>Demobilize - Install Jamf Connect</name>
@@ -658,32 +615,16 @@ resultPolicy1=$( curl -H "Content-Type: application/xml" \
 			</category>
 		</self_service_categories>
 	</self_service>
-</policy>'
+</policy>
+EOF
 )
-resultPolicy1Code=$( echo "$resultPolicy1" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultPolicy1Code" == "201" ]]; then
-		echo "Demobilize - Install Jamf Connect policy created"
-		break
-	else
-		echo "$resultPolicy1Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Demobilize - Install Jamf Connect policy"
-	fi
-sleep 3
-done
-
+step "Demobilize - Install Jamf Connect policy created" \
+	"Error creating Demobilize - Install Jamf Connect policy" \
+	POST "$(classicUrl policies/id/0)" "$XML" "$policy1" 201
 echo
 
-## Create Policy 2
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultPolicy2=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/policies/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+policy2=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <policy>
 	<general>
 		<name>Demobilize - Inventory update</name>
@@ -720,33 +661,18 @@ resultPolicy2=$( curl -H "Content-Type: application/xml" \
 	<maintenance>
 		<recon>true</recon>
 	</maintenance>
-</policy>'
+</policy>
+EOF
 )
-resultPolicy2Code=$( echo "$resultPolicy2" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultPolicy2Code" == "201" ]]; then
-		echo "Demobilize - Inventory update policy created"
-		break
-	else
-		echo "$resultPolicy2Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Demobilize - Inventory update policy"
-	fi
-	sleep 3
-done
-
+step "Demobilize - Inventory update policy created" \
+	"Error creating Demobilize - Inventory update policy" \
+	POST "$(classicUrl policies/id/0)" "$XML" "$policy2" 201
 echo
 
-## Policy 3 for demobilize only workflow
-demobilizePolicy(){
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultPolicy3=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/policies/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+## Policy 3, depends on the workflow chosen earlier
+if [[ "$selection" == "1" ]]; then
+	policy3=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <policy>
 	<general>
 		<name>Demobilize - Reset login window</name>
@@ -765,32 +691,16 @@ resultPolicy3=$( curl -H "Content-Type: application/xml" \
 		<kill_process>false</kill_process>
 		<run_command>/usr/local/bin/authchanger -reset</run_command>
 	</files_processes>
-</policy>'
+</policy>
+EOF
 )
-resultPolicy3Code=$( echo "$resultPolicy3" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultPolicy3Code" == "201" ]]; then
-		echo "Demobilize - Reset login window policy created"
-		break
-	else
-		echo "$resultPolicy3Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Demobilize - Reset login window policy"
-	fi
-	sleep 3
-done
-}
-
-## Policy 3 for demobilize and migrate workflow
-demobilizeMigratePolicy(){
-count="1"
-until [[ "$count" -eq 3 ]]; do
-resultPolicy3=$( curl -H "Content-Type: application/xml" \
--sfu "${apiUser}:${apiPass}" "${jssURL}JSSResource/policies/id/0" \
--X POST \
--w "##%{http_code}" \
--d '<?xml version="1.0" encoding="UTF-8"?>
+	step "Demobilize - Reset login window policy created" \
+		"Error creating Demobilize - Reset login window policy" \
+		POST "$(classicUrl policies/id/0)" "$XML" "$policy3" 201
+	lastPolicy="Demobilize - Reset login window"
+else
+	policy3=$(cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
 <policy>
 	<general>
 		<name>Demobilize - Activate Jamf Connect Login</name>
@@ -812,47 +722,24 @@ resultPolicy3=$( curl -H "Content-Type: application/xml" \
 			<priority>After</priority>
 		</script>
 	</scripts>
-</policy>'
+</policy>
+EOF
 )
-resultPolicy3Code=$( echo "$resultPolicy3" | awk -F"##" '{ print $2 }' )
-	if [[ "$resultPolicy3Code" == "201" ]]; then
-		echo "Demobilize - Reset login window policy created"
-		break
-	else
-		echo "$resultPolicy3Code"
-		(( count++ ))
-	fi
-	if [[ "$count" -eq 3 ]]; then
-		echo "Error creating Demobilize - Reset login window policy"
-	fi
-	sleep 3
-done
-}
-
-## Build the correct policy for the workflow based on earlier user choice
-if [[ "$selection" == "1" ]]; then
-	demobilizePolicy
-	echo
-	echo "-------------"
-	echo "**NOTE**"
-	echo
-	echo "Additional setup steps are required"
-	echo
-	echo 'Scope the configuration profile "Demobilize - Jamf System Events PPPC" to target the Smart Group "Demobilize - Jamf Connect installed"'
-	echo "Add JamfConnect.pkg to the policy Demobilize - Install Jamf Connect"
-	echo "Add JamfConnectLaunchAgent.pkg to the policy Demobilize - Reset login window"
-else
-	demobilizeMigratePolicy
-	echo
-	echo "-------------"
-	echo "**NOTE**"
-	echo
-	echo "Additional setup steps are required"
-	echo
-	echo 'Scope the configuration profile "Demobilize - Jamf System Events PPPC" to target the Smart Group "Demobilize - Jamf Connect installed"'
-	echo "Add JamfConnect.pkg to the policy Demobilize - Install Jamf Connect"
-	echo "Add JamfConnectLaunchAgent.pkg to the policy Demobilize - Activate Jamf Connect Login"
+	step "Demobilize - Activate Jamf Connect Login policy created" \
+		"Error creating Demobilize - Activate Jamf Connect Login policy" \
+		POST "$(classicUrl policies/id/0)" "$XML" "$policy3" 201
+	lastPolicy="Demobilize - Activate Jamf Connect Login"
 fi
+
+echo
+echo "-------------"
+echo "**NOTE**"
+echo
+echo "Additional setup steps are required"
+echo
+echo 'Scope the configuration profile "Demobilize - Jamf System Events PPPC" to target the Smart Group "Demobilize - Jamf Connect installed"'
+echo "Add JamfConnect.pkg to the policy Demobilize - Install Jamf Connect"
+echo "Add JamfConnectLaunchAgent.pkg to the policy ${lastPolicy}"
 
 echo
 echo "-------------"
@@ -863,4 +750,5 @@ echo "-------------"
 echo "Common HTTP status codes"
 echo "400 - Bad request"
 echo "401 - Unauthorized (check your API credentials/privileges)"
+echo "403 - Forbidden (API role is missing a required privilege)"
 echo "409 - Conflict (check that the item does not already exist)"
